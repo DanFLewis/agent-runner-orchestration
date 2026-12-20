@@ -60,6 +60,7 @@ _ISO_DB_INIT_LOCK = threading.Lock()
 # Lanes: every opencode session gets a data dir (and so a SQLite DB) of its own, picked from a pool,
 # so concurrent workers stop failing with "database is locked" on one shared 600 MB store.
 AGENT_RUNNER_OPENCODE_LANES_ROOT = f"{AGENT_RUNNER_OPENCODE_ROOT}/lanes"
+WORKER_CONFIG_PATH = _cfg.OPENCODE_WORKER_CONFIG
 OPENCODE_LANES = max(1, int(os.environ.get("AGENT_RUNNER_OPENCODE_LANES", str(_OC.get("lanes", 10)))))
 _LANE_ACTIVE: dict[int, int] = {}
 
@@ -148,11 +149,19 @@ def ensure_isolated_opencode_env(lane: int | None = None) -> dict[str, str]:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
 
-    return {
+    env = {
         **os.environ,
         "XDG_DATA_HOME": data_home,
         "XDG_STATE_HOME": AGENT_RUNNER_OPENCODE_STATE_HOME,
     }
+    # Deny web search / web fetch / question tools for every Agent run (the global
+    # ~/.config/opencode config, which interactive opencode uses, is left alone). `--auto` approves any
+    # permission that is not explicitly denied, so the prompt-only "no web search" rule never held.
+    if os.path.isfile(WORKER_CONFIG_PATH) and not os.environ.get("OPENCODE_CONFIG"):
+        env["OPENCODE_CONFIG"] = WORKER_CONFIG_PATH
+    return env
+
+
 
 
 def acquire_opencode_lane() -> int:
@@ -318,8 +327,33 @@ class TransientBackendError(RuntimeError):
     """A model call failed for a local, retryable reason (e.g. opencode's SQLite DB was locked)."""
 
 
-# opencode's shared SQLite store: another worker held the write lock. Retry the call, don't pause lanes.
-TRANSIENT_ERR_RE = re.compile(r"(?:database is locked|Failed to execute statement|SQLITE_BUSY)", re.I)
+# Local, retryable failures that are NOT a provider quota: opencode's shared SQLite store ("Failed to execute
+# statement", locked), git/worktree hiccups, a worker that asked for interactive input the run cannot answer
+# (Web Search / question), pack-flash errors. These retry with backoff; they never pause the fleet.
+TRANSIENT_ERR_RE = re.compile(
+    r"(?:database is locked|Failed to execute statement|SQLITE_BUSY|SQLITE_LOCKED"
+    r"|Cancelled a request for input"
+    r"|index\.lock|cannot lock ref|unable to (?:create|lock|read|access)|git ls-tree failed"
+    r"|recycle-worktree\.sh failed|worktree list.{0,40}timed out|timed out after \d+ seconds"
+    r"|being used by another process|Connection (?:reset|aborted)|ECONNRESET|EBUSY"
+    r"|pack-flash error:|pack-flash\.py failed \(4\)|exited \(\d+\); err=\s*$)",
+    re.I,
+)
+# Only a real provider 429 / quota message pauses dispatch.
+# Backend quota patterns come from config (backends[].quota_patterns); provider.go-active is opencode's own marker.
+HARD_QUOTA_RE = re.compile(_cfg.quota_regex() + r"|provider\.go-active", re.I)
+
+
+def classify_failure_text(text: str) -> str | None:
+    """Return "quota", "transient" or None for an error string (stderr, event message, exception text)."""
+    if not text:
+        return None
+    if HARD_QUOTA_RE.search(text):
+        return "quota"
+    if TRANSIENT_ERR_RE.search(text):
+        return "transient"
+    return None
+
 
 
 def classify_opencode_failure(error_objs: list[Any], error_msgs: list[str], err_s: str) -> str | None:
@@ -337,12 +371,10 @@ def classify_opencode_failure(error_objs: list[Any], error_msgs: list[str], err_
                             return "quota"
                     except (TypeError, ValueError):
                         pass
+            if str(obj.get("type") or "") == "provider.go-active":
+                return "quota"
     err_text = "\n".join(error_msgs) + ("\n" + err_s if err_s else "")
-    if QUOTA_ERR_RE.search(err_text):
-        return "quota"
-    if TRANSIENT_ERR_RE.search(err_text):
-        return "transient"
-    return None
+    return classify_failure_text(err_text)
 
 
 class WorkerStalledError(RuntimeError):
@@ -743,6 +775,10 @@ class ClaudeCLISession:
                 # Like the isolated opencode data home: no global CLAUDE.md / auto-memory in slice workers
                 "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                # Sonnet lanes: compact near ~170k instead of near the full window.
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW": os.environ.get(
+                    "AGENT_RUNNER_CLAUDE_COMPACT_WINDOW", os.environ.get("SLICE_CLAUDE_COMPACT_WINDOW", "200000")
+                ),
             },
         )
 
@@ -879,6 +915,14 @@ class OpenCodeCLISession:
         self.started: bool = False
         self.last_cost_usd: float = 0.0
         self.lane: int | None = None  # pinned on first run: a continued session must use the same DB
+        self.on_session: Callable[[str, int | None], None] | None = None  # persists (session id, lane) for restart resume
+
+    def resume(self, conversation_id: str, lane: int | None) -> None:
+        """Continue an existing opencode session (after a runner restart): `--session <id>` on the same lane DB."""
+        if conversation_id:
+            self.conversation_id = conversation_id
+            self.started = True
+            self.lane = lane
 
     @staticmethod
     def _kill_proc_tree(proc: asyncio.subprocess.Process) -> None:
@@ -1007,6 +1051,11 @@ class OpenCodeCLISession:
 
             sid = str(ev.get("sessionID") or "").strip()
             if sid:
+                if sid != self.conversation_id and self.on_session is not None:
+                    try:
+                        self.on_session(sid, self.lane)
+                    except Exception:
+                        pass
                 self.conversation_id = sid
 
             etype = ev.get("type")
@@ -1119,7 +1168,7 @@ class OpenCodeCLISession:
         timeout_sec: int,
         stall_timeout_sec: int,
         title: str,
-        attempts: int = 3,
+        attempts: int = 4,
     ) -> str:
         """_run_once, retried with jittered backoff on transient local errors (opencode DB locked)."""
         import random
@@ -1137,7 +1186,7 @@ class OpenCodeCLISession:
                     title=title if attempt == 1 else f"{title} (retry {attempt})",
                 )
             except TransientBackendError as exc:
-                delay = 5 * attempt + random.uniform(0, 10)
+                delay = min(120.0, 10.0 * (2 ** (attempt - 1))) + random.uniform(0, 10)  # 10s, 20s, 40s ... capped at 120s
                 if attempt >= attempts or int(timeout_sec - (time.monotonic() - start)) < delay + 60:
                     raise
                 self._log(f"[agent] {title}: {str(exc)[:160]} — retry {attempt + 1}/{attempts} in {delay:.0f}s")
@@ -1145,10 +1194,15 @@ class OpenCodeCLISession:
                 if self.started and self.conversation_id:
                     # The session exists and may have done part of the work: continue it, don't restart.
                     prompt = (
-                        "Your previous turn was interrupted by a transient local storage error. "
+                        "Your previous turn was interrupted by a transient local error. "
                         "Check the current state of the files and continue the task from where it stopped, "
                         "then give your final reply in the required format."
                     )
+                    if "Cancelled a request for input" in str(exc):
+                        prompt += (
+                            " Web search, web fetch and interactive questions are DISABLED in this run: "
+                            "never call them; use only the local repo, files and shell."
+                        )
         raise AssertionError("unreachable")
 
     async def send(
@@ -1159,6 +1213,8 @@ class OpenCodeCLISession:
         stall_timeout_sec: int = 1080,
         wt: str = "",
         slug: str = "",
+        nudge_after_sec: int = 0,
+        nudge_prompt: str = "",
     ) -> Any:
         run_cwd = wt or self.cwd
         if not os.path.isdir(run_cwd):
@@ -1180,13 +1236,44 @@ class OpenCodeCLISession:
             )
         full_prompt = "\n\n".join(sections)
 
-        reply = await self._run_retrying(
-            full_prompt,
-            run_cwd=run_cwd,
-            timeout_sec=timeout_sec,
-            stall_timeout_sec=stall_timeout_sec,
-            title=title,
-        )
+        if nudge_after_sec and nudge_prompt and timeout_sec > nudge_after_sec + 300:
+            # Wrap-up nudge: opencode `run` takes one prompt per process, so at nudge_after_sec the run is
+            # stopped and the SAME session is continued with a wrap-up instruction for the remaining time,
+            # instead of losing everything at the hard timeout.
+            try:
+                reply = await self._run_retrying(
+                    full_prompt,
+                    run_cwd=run_cwd,
+                    timeout_sec=nudge_after_sec,
+                    stall_timeout_sec=stall_timeout_sec,
+                    title=title,
+                )
+            except asyncio.TimeoutError:
+                if not self.conversation_id:
+                    raise
+                self.started = True  # the aborted run still created the session: continue it with --session
+                remaining = int(timeout_sec - (time.monotonic() - start_mono))
+                self._log(f"[agent] {title}: {nudge_after_sec // 60} min elapsed - sending wrap-up nudge ({remaining // 60} min left)")
+                if not self._unwrap_text:
+                    nudge_prompt = nudge_prompt.rstrip() + (
+                        "\n\nREQUIRED FINAL OUTPUT FORMAT: end your final message with ONLY a single valid JSON object "
+                        f"matching this JSON Schema:\n```json\n{json.dumps(self._raw_schema, indent=2)}\n```"
+                    )
+                reply = await self._run_retrying(
+                    nudge_prompt,
+                    run_cwd=run_cwd,
+                    timeout_sec=max(60, remaining),
+                    stall_timeout_sec=stall_timeout_sec,
+                    title=f"{title} (wrap-up)",
+                )
+        else:
+            reply = await self._run_retrying(
+                full_prompt,
+                run_cwd=run_cwd,
+                timeout_sec=timeout_sec,
+                stall_timeout_sec=stall_timeout_sec,
+                title=title,
+            )
         if self._unwrap_text:
             return reply
 

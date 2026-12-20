@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-LLM per-slice context pack builder (<= 10 KB)."""
+"""Zero-LLM per-slice context pack builder (<= 10 KB).
+
+Also exports code_map_sections() (token -> file:line map plus example files, ~4 KB) for pack-flash.py.
+"""
 
 from __future__ import annotations
 
@@ -341,6 +344,161 @@ def matching_seam_lines(seam_map_path: str, resolved_files: list[str]) -> list[s
                 out.append(s)
     return out[:12]
 
+MAP_PREFIXES = [
+    ("libcockatrice_network/libcockatrice/network/server/remote/game/", "G/"),
+    ("libcockatrice_rules/libcockatrice/rules/", "R/"),
+]
+MAP_STOP = {
+    "param", "expr", "token", "static", "trigger", "zone", "defined", "valid", "Defined", "Valid", "Count",
+    "Trigger", "Mode", "Cost", "Amount", "Number", "Player", "Card", "Self", "Remembered", "Imprinted",
+    "Ability", "Effect", "Static", "Spell", "Origin", "Execute", "Cause",
+}
+DEF_LINE_RE = re.compile(r"\b(?:case|void|bool|static|struct|enum|class|TEST_F|TEST)\b|::|QStringLiteral\(\"")
+CODE_MAP_BYTES = 2300
+EXAMPLES_BYTES = 1700
+
+
+def short_path(p: str) -> str:
+    for full, short in MAP_PREFIXES:
+        if p.startswith(full):
+            return short + p[len(full):]
+    return p
+
+
+def derive_search_tokens(spec_text: str, blockers: list[str], grep_tokens: list[str], limit: int = 10) -> list[str]:
+    toks: list[str] = list(grep_tokens)
+    for m in re.finditer(r"\b(?:Mode|DB|SP|AB|ST)\$\s*(\w+)", spec_text):
+        toks.append(m.group(1))
+    for m in re.finditer(r"`([A-Z]\w{4,})\$?`", spec_text):
+        toks.append(m.group(1))
+    for m in re.finditer(r"\b([A-Z][A-Za-z]{4,})\$", spec_text):
+        toks.append(m.group(1))
+    for b in blockers:
+        for part in re.split(r"[:.]", b):
+            toks.append(part)
+    out = [t for t in dedupe([t.strip() for t in toks]) if len(t) >= 5 and t not in MAP_STOP and re.fullmatch(r"\w+", t)]
+    return out[:limit]
+
+
+def grep_code(repo: str, ref: str, wt: str | None, tokens: list[str], max_lines: int = 600) -> list[tuple[str, int, str]]:
+    if not tokens:
+        return []
+    args = ["-n", "-I", "-F", "--no-color"]
+    for t in tokens:
+        args += ["-e", t]
+    paths = ["--", "libcockatrice_*", "tests"]
+    if wt and os.path.isdir(wt):
+        res = run_cmd(["git", "-C", wt, "grep", *args, *paths])
+        prefix = ""
+    else:
+        res = run_cmd(["git", "-C", repo, "grep", *args, ref, *paths])
+        prefix = ref + ":"
+    hits: list[tuple[str, int, str]] = []
+    for line in res.stdout.splitlines()[:max_lines]:
+        if prefix and line.startswith(prefix):
+            line = line[len(prefix):]
+        m = re.match(r"^(.+?):(\d+):(.*)$", line)
+        if m and not m.group(1).endswith((".proto", ".pb.h", ".pb.cc", ".md", ".txt")):
+            hits.append((m.group(1), int(m.group(2)), m.group(3).strip()))
+    return hits
+
+
+def code_map_sections(
+    repo: str,
+    ref: str,
+    wt: str | None,
+    resolved_files: list[str],
+    tokens: list[str],
+    map_cap: int = CODE_MAP_BYTES,
+    ex_cap: int = EXAMPLES_BYTES,
+) -> str:
+    """Compact code map (token -> file:line) plus 1-3 example files; <= ~4 KB. Zero LLM."""
+    hits = grep_code(repo, ref, wt, tokens)
+    if not hits:
+        return ""
+    by_tok: dict[str, list[tuple[int, str, int, str]]] = {}
+    per_file: dict[str, dict] = {}
+    rset = set(resolved_files)
+    for path, ln, txt in hits:
+        is_test = path.startswith("tests/")
+        is_comment = txt.startswith(("//", "*", "/*", "///"))
+        for t in tokens:
+            if t not in txt:
+                continue
+            score = (3 if DEF_LINE_RE.search(txt) else 0) + (2 if path in rset else 0)
+            score -= (3 if is_comment else 0) + (2 if is_test else 0)
+            by_tok.setdefault(t, []).append((score, path, ln, txt))
+            pf = per_file.setdefault(path, {"toks": set(), "lines": []})
+            pf["toks"].add(t)
+            pf["lines"].append((ln, txt, t))
+
+    map_lines = ["## Code Map (token -> file:line; G/ = " + MAP_PREFIXES[0][0] + ", R/ = " + MAP_PREFIXES[1][0] + ")"]
+    used = len(map_lines[0]) + 1
+    for t in tokens:
+        cands = sorted(by_tok.get(t, []), key=lambda c: (-c[0], c[2]))
+        picked: list[tuple[int, str, int, str]] = []
+        seen_files: set[str] = set()
+        for c in cands:
+            if c[1] in seen_files or c[1].startswith("tests/") and picked:
+                continue
+            seen_files.add(c[1])
+            picked.append(c)
+            if len(picked) >= 3:
+                break
+        for _, path, ln, txt in picked:
+            txt = re.sub(r"\s+", " ", txt)
+            if len(txt) > 70:
+                txt = txt[:67] + "..."
+            row = f"- `{t}` {short_path(path)}:{ln} `{txt}`"
+            if used + len(row) + 1 > map_cap:
+                break
+            map_lines.append(row)
+            used += len(row) + 1
+    if len(map_lines) == 1:
+        map_lines = []
+
+    # Example files: the most token-diverse files outside the target set, tests first.
+    ranked = sorted(
+        (p for p in per_file if p not in rset and p != SCRIPT_SUPPORT_PATH),
+        key=lambda p: (not p.startswith("tests/"), -len(per_file[p]["toks"]), -len(per_file[p]["lines"]), p),
+    )
+    ex_lines: list[str] = []
+    used = 0
+    n = 0
+    for p in ranked:
+        if n >= 3:
+            break
+        pf = per_file[p]
+        body = []
+        seen_t: set[str] = set()
+        for ln, txt, t in sorted(pf["lines"], key=lambda x: (not DEF_LINE_RE.search(x[1]), x[0])):
+            if t in seen_t and len(body) >= 2:
+                continue
+            if any(b[0] == ln for b in body):
+                continue
+            seen_t.add(t)
+            body.append((ln, txt))
+            if len(body) >= 4:
+                break
+        block = [f"- `{short_path(p)}` ({', '.join(sorted(pf['toks']))})"]
+        for ln, txt in sorted(body):
+            txt = re.sub(r"\s+", " ", txt)
+            block.append(f"  - L{ln}: {txt[:100]}")
+        size = sum(len(x) + 1 for x in block)
+        if used + size > ex_cap:
+            break
+        ex_lines.extend(block)
+        used += size
+        n += 1
+    out: list[str] = []
+    if map_lines:
+        out.extend(map_lines)
+    if ex_lines:
+        out.extend(["", "## Examples Already Implementing Similar Mechanics (copy the pattern)"])
+        out.extend(ex_lines)
+    return "\n".join(out)
+
+
 
 def find_bash() -> str:
     found = shutil.which("bash")
@@ -429,6 +587,7 @@ def render_pack(
     landmark_cap: int,
     card_count_cap: int,
     card_lines_cap: int,
+    code_map: str = "",
 ) -> str:
     wt_disp = f"`{wt}`" if wt else f"(none — reading `{ref}`)"
     wt_arg = wt if wt else "<WT>"
@@ -459,6 +618,9 @@ def render_pack(
     if seam_lines:
         parts.extend(["", "## Seam Map Anchors"])
         parts.extend(seam_lines)
+
+    if code_map:
+        parts.extend(["", code_map])
 
     if file_landmarks:
         parts.extend(["", "## Target File Landmarks"])
@@ -499,7 +661,14 @@ def main() -> int:
     parser.add_argument("--out", default="")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--ref", default=DEFAULT_REF)
+    parser.add_argument("--grep", default="", help="Comma-separated code tokens for the code map")
+    parser.add_argument("--no-code-map", action="store_true", help="Skip the code map and examples sections")
+    parser.add_argument("--dry-run", action="store_true", help="Print the pack to stdout; no worktree, claim or file writes")
     args = parser.parse_args()
+    if args.dry_run:
+        args.prepare_worktree = False
+        args.out = ""
+        args.local_llm = False
 
     wt = norm_win_path(args.worktree) if args.worktree else None
     row_text = find_plan_row(args.plan, args.row)
@@ -534,11 +703,19 @@ def main() -> int:
             (rel, len(content.encode("utf-8")), extract_landmarks(content, limit=25, include_cases=(rel != SCRIPT_SUPPORT_PATH)))
         )
 
+    code_map = ""
+    if not args.no_code_map:
+        grep_tokens = [x.strip() for x in args.grep.split(",") if x.strip()]
+        code_map = code_map_sections(
+            args.repo, args.ref, wt, resolved_files,
+            derive_search_tokens(combined_spec, blockers, grep_tokens),
+        )
+
     llm_hints = ""
     if args.local_llm:
         draft = render_pack(
             args.slug, wt, args.ref, row_text, args.spec, resolved_files, missing_files,
-            blockers, blocker_lines, seam_lines, file_landmarks, cards, "", 15, 2, 10,
+            blockers, blocker_lines, seam_lines, file_landmarks, cards, "", 15, 2, 10, code_map,
         )
         llm_hints = run_local_llm_hints(draft)
 
@@ -553,7 +730,7 @@ def main() -> int:
         pack = render_pack(
             args.slug, wt, args.ref, row_text, args.spec, resolved_files, missing_files,
             blockers, blocker_lines, seam_lines, file_landmarks, cards, llm_hints,
-            lm_cap, c_cnt, c_lns,
+            lm_cap, c_cnt, c_lns, code_map,
         )
         if len(pack.encode("utf-8")) <= MAX_BYTES:
             break
@@ -562,7 +739,7 @@ def main() -> int:
         pack = raw.decode("utf-8", "ignore") + "\n\n[truncated to 10 KB cap]\n"
 
     out_path = norm_win_path(args.out) if args.out else ""
-    if not out_path and wt:
+    if not out_path and wt and not args.dry_run:
         build_dir = os.path.join(wt, "build")
         out_path = os.path.join(build_dir if os.path.isdir(build_dir) else wt, ".slice-pack.md").replace("\\", "/")
 
@@ -573,7 +750,7 @@ def main() -> int:
             f.write(data)
         print(f"{out_path} ({len(data)} bytes)")
     else:
-        sys.stdout.write(pack)
+        sys.stdout.buffer.write(pack.encode("utf-8"))
     return 0
 
 

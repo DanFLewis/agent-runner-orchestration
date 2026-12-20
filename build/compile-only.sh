@@ -17,7 +17,7 @@ cmd_file="$wt/build/.compile-only-$$.cmd"; log=$(mktemp); trap 'rm -f "$cmd_file
 } > "$cmd_file"
 cd "$wt" || exit 2
 t=$(date +%s)
-bash "$AGENT_RUNNER_ROOT/build/build-slot.sh" --light cmd.exe //c "$(cygpath -w "$cmd_file")" > "$log" 2>&1; rc=$?
+bash "$AGENT_RUNNER_ROOT/build/build-slot.sh" --elastic cmd.exe //c "$(cygpath -w "$cmd_file")" > "$log" 2>&1; rc=$?
 if [ $rc -eq 0 ]; then echo "OK ($(( $(date +%s)-t ))s): $(grep -m1 compile-only: "$log"), no tests linked"; rm -f "$log"; exit 0; fi
 echo "FAIL (exit $rc, $(( $(date +%s)-t ))s) [log: $log]"
 grep -E '^FAILED:|error C|fatal error|ninja: error|CMake Error' "$log" | cut -c1-300 | head -40 || true

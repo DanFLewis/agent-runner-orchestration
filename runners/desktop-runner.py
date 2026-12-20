@@ -51,6 +51,7 @@ from agent_gateway import (
     ModelGateway,
     QuotaExhaustedError,
     WorkerStalledError,
+    classify_failure_text,
     await_with_stall_watchdog,
     check_external_pr_reviews,
     disarm_stale_ar_sessions,
@@ -1384,6 +1385,12 @@ async def _run_pr_fix_agent(
             slug=slug,
             model_override=model,
         )
+        # Run the fix in the slice worker's own session when its worktree is being reused: it already knows the code and spec
+        if reused_wt and state is not None and hasattr(fixer, "resume"):
+            orig = state.get("slices", {}).get(branch, {})
+            if orig.get("cid") and orig.get("lane") is not None and norm_path(orig.get("worktree") or "") == reused_wt:
+                fixer.resume(str(orig["cid"]), orig.get("lane"))
+                log(f"[drain] PR #{num}: fix turn continues original worker session {str(orig['cid'])[:14]}")
         res = await fixer(task, timeout_sec=timeout_sec)
         return (res, fixer.conversation_id or "")
     except QuotaExhaustedError:
@@ -1421,6 +1428,77 @@ def _is_non_blocking_file(path: str) -> bool:
         or fnmatch.fnmatch(path, "*tests/movecard_tests/test-list.cmake")
         or path in ("docs/forge-coverage.md", "docs/proto-registry.md")
     )
+
+
+# ---------------------------------------------------------------------------
+# Failure classification + transient retry (reliability 2026-12-20)
+# ---------------------------------------------------------------------------
+
+TRANSIENT_MAX_TRIES = 6  # worker-side transient failures (SQLite, git, network) before a slice is quarantined
+PACK_MAX_TRIES = 3  # pack-flash failures per slice before that slice (only) is quarantined
+PACK_BREAKER_WINDOW_SEC = 300
+PACK_BREAKER_PAUSE_SEC = 420
+_PACK_FAIL_TIMES: list[float] = []
+_PACK_BREAKER_UNTIL = 0.0
+WORKER_RULES_PATH = _cfg.WORKER_PROMPT_RULES
+
+
+class PackFlashError(RuntimeError):
+    def __init__(self, rc: int, err: str) -> None:
+        super().__init__(f"pack-flash.py failed ({rc}): {err}")
+        self.rc = rc
+
+
+def transient_backoff_sec(tries: int) -> int:
+    return int(min(600, 30 * (2 ** max(0, tries - 1))))
+
+
+def worker_prompt_rules() -> str:
+    """Extra worker rules maintained in worker-prompt-rules.md (read at each dispatch; absent file = none)."""
+    try:
+        with open(WORKER_RULES_PATH, encoding="utf-8") as f:
+            txt = f.read().strip()
+    except OSError:
+        return ""
+    return ("\n\nADDITIONAL WORKER RULES:\n" + txt) if txt else ""
+
+
+def note_pack_failure(slug: str) -> None:
+    """Circuit breaker: several pack-flash failures in a short window means a shared cause (git ref/lock), so stop dispatching for a while."""
+    global _PACK_BREAKER_UNTIL
+    now = time.monotonic()
+    _PACK_FAIL_TIMES.append(now)
+    _PACK_FAIL_TIMES[:] = [t for t in _PACK_FAIL_TIMES if now - t <= PACK_BREAKER_WINDOW_SEC]
+    if len(_PACK_FAIL_TIMES) >= 3 and now >= _PACK_BREAKER_UNTIL:
+        _PACK_BREAKER_UNTIL = now + PACK_BREAKER_PAUSE_SEC
+        log(f"[pack-breaker] {len(_PACK_FAIL_TIMES)} pack-flash failures in {PACK_BREAKER_WINDOW_SEC}s (last `{slug}`) - pausing new dispatch {PACK_BREAKER_PAUSE_SEC}s; no slice quarantined for it")
+
+
+def pack_breaker_active() -> bool:
+    return time.monotonic() < _PACK_BREAKER_UNTIL
+
+
+async def pr_patch_id(repo: str, num: int) -> str:
+    """`git patch-id --stable` of the PR diff: unchanged by a clean rebase (line offsets and index hashes are ignored)."""
+    try:
+        r = await run_cmd(["gh", "pr", "diff", str(num), "-R", repo], timeout=60)
+        if r.returncode != 0 or not r.stdout.strip():
+            return ""
+        out = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "patch-id", "--stable"],
+            input=r.stdout,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        parts = (out.stdout or "").split()
+        return parts[0] if out.returncode == 0 and parts else ""
+    except Exception:
+        return ""
 
 
 def launch_order(items: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1805,7 +1883,17 @@ async def _drain_one_pr(
         # During a quota cooldown, a clean approval already given at this exact SHA is reused so
         # the merge can go ahead; with none, the PR waits for the cooldown to end.
         cached = rec.get("approved_review") if gw.in_quota_cooldown() else None
-        if cached and cached.get("sha") == head_sha:
+        rebase_cached = None
+        ap = rec.get("approved_review")
+        if not (cached and cached.get("sha") == head_sha) and ap and ap.get("patch_id") and ap.get("sha") != head_sha:
+            cur_pid = await pr_patch_id(repo, num)
+            if cur_pid and cur_pid == ap["patch_id"]:
+                rebase_cached = ap
+        if rebase_cached:
+            log(f"[drain] PR #{num} ({branch}) head moved {str(rebase_cached.get('sha'))[:9]} -> {head_sha[:9]} with an identical patch-id (clean rebase) - reusing approval")
+            rebase_cached["sha"] = head_sha
+            review, rcid, is_transient = rebase_cached["review"], rebase_cached.get("rcid", ""), False
+        elif cached and cached.get("sha") == head_sha:
             log(f"[drain] PR #{num} ({branch}) quota cooldown — reusing approval given at {head_sha[:9]}")
             review, rcid, is_transient = cached["review"], cached.get("rcid", ""), False
         elif _wait_quota(gw, rec):
@@ -1847,7 +1935,7 @@ async def _drain_one_pr(
         conforms = bool(review.get("plan_conformance", False))
 
         if verdict == "APPROVE" and conforms and risk != "high" and not issues:
-            rec["approved_review"] = {"sha": head_sha, "review": review, "rcid": rcid}
+            rec["approved_review"] = {"sha": head_sha, "review": review, "rcid": rcid, "patch_id": await pr_patch_id(repo, num)}
             # If PR body only lacked a "Still manual" section, append it cleanly before merge
             if only_still_manual:
                 body_res = await run_cmd(["gh", "pr", "view", str(num), "-R", repo, "--json", "body"], timeout=30)
@@ -1908,6 +1996,7 @@ async def _drain_one_pr(
                     srec = state["slices"].setdefault(branch, {})
                     queue_unfinished_part(branch, num, pr.get("body") or "", queue_path)
                     srec["status"] = "done"
+                    srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                     srec["pr"] = num
                     srec["merged_sha"] = head_sha
                     if parent_item:
@@ -2144,7 +2233,7 @@ async def run_slice_worker(
             save_state(state)
             return
         if pres.returncode != 0:
-            raise RuntimeError(f"pack-flash.py failed ({pres.returncode}): {pres.stderr.strip()[:260]}")
+            raise PackFlashError(pres.returncode, (pres.stderr.strip() or pres.stdout.strip())[:700])
 
         # Read worktree path from freshly written claim
         claim_path = os.path.join(CLAIMS_DIR, f"{slug}.json")
@@ -2214,13 +2303,18 @@ async def run_slice_worker(
             "Exit 1 (it prints an owner): do not edit it; report status='blocked'.\n"
             "- If you report 'blocked' because you need files, put their repo paths in `needed_files`.\n"
             "- NEVER modify `docs/forge-coverage.md`. NEVER add card-name branches. NEVER add Co-Authored-By or Generated with lines.\n"
-            "- This run has no web search or internet access: never request Web Search; use the local repo, files and tools only.\n"
+            "- Web search, web fetch and interactive questions are DISABLED in this run (they cannot be answered and abort the run): never call WebSearch, WebFetch or a question tool; use the local repo, files and shell only.\n"
+            "- Batch reads: read several files per step and prefer grep over re-reading; do not re-read a file you already have.\n"
+            "- Shell calls that run `quiet-build.sh`, `quiet-test.sh` or `pre-pr.sh` MUST pass `timeout: 600000` (ms) in the shell tool call; the default is too short and the build would be killed.\n"
+            "- Commit locally after each green test target so progress is never lost.\n"
+            "- Keep context small: once your context passes roughly 150k tokens, stop exploring, commit what works, and finish the slice or report status='blocked' with a clear summary rather than continuing to grow the context.\n"
             "- Keep LF line endings only (strip \\r if edits introduce CRLF). Insert CMake entries alphabetically, never at EOF.\n"
             "- Call `gaplog::recordGap(...)` before any manual refusal.\n"
             "- Build ONLY named targets via `C:/Program Files/Git/bin/bash.exe " + _cfg.script('quiet-build.sh') + "` (NEVER build all, NEVER run compile-only.sh).\n"
             "- Run `python " + _cfg.PLANS_DIR + "/flash-gate.py --worktree " + wt + "` and `pre-pr.sh` before pushing.\n"
             "- Push branch `" + slug + "` to `commander` and open a PR against `develop` (`gh pr create -R " + _cfg.REPO_MAIN + " --base develop --head " + slug + " ...`). ALWAYS include a `## Still manual` section in the PR body listing what intentionally stays manual (required by pr-audit-diff.py). Do NOT merge the PR.\n"
             "- Always end by calling `finish` (or returning the structured JSON receipt)."
+            + worker_prompt_rules()
         )
         worker = gw.create_session(
             "worker",
@@ -2233,6 +2327,12 @@ async def run_slice_worker(
             slug=slug,
             watch_transcript=True,
         )
+        if hasattr(worker, "on_session"):
+            def _persist_session(sid: str, lane: Any, _rec: dict[str, Any] = srec) -> None:
+                _rec["cid"] = sid
+                _rec["lane"] = lane
+                save_state(state)
+            worker.on_session = _persist_session
 
         primary_target = targets[0] if targets else (siblings[0] if siblings else "card_script_test")
         turn1_prompt = (
@@ -2251,12 +2351,24 @@ async def run_slice_worker(
 
         log(f"[{slug}] Launching {worker_spec['backend']}:{worker_spec['model']} worker in {wt}")
         try:
+            nudge_kw: dict[str, Any] = {}
+            if worker_spec["backend"] == "opencode" and int(cfg.get("nudge_after_sec", 3600)) > 0:
+                nudge_kw = {
+                    "nudge_after_sec": int(cfg.get("nudge_after_sec", 3600)),
+                    "nudge_prompt": (
+                        "TIME CHECK: you have been working about an hour and the hard limit is near. Stop exploring now. "
+                        f"Run `flash-gate.py` and the targeted tests once, commit (LF only), push `{slug}` to `commander`, "
+                        "open the PR against `develop` (with a `## Still manual` section), and finish. If it cannot be done, "
+                        "commit and push what works and report status='blocked' with a precise summary."
+                    ),
+                }
             res = await worker(
                 turn1_prompt,
                 timeout_sec=cfg["worker_timeout_sec"],
                 stall_timeout_sec=int(cfg.get("stall_timeout_sec", 1080)),
                 wt=wt,
                 slug=slug,
+                **nudge_kw,
             )
             srec["cid"] = worker.conversation_id or ""
         except (WorkerStalledError, asyncio.TimeoutError) as stall_exc:
@@ -2303,6 +2415,7 @@ async def run_slice_worker(
 
             if gate.returncode == 0 and matched_pr and res.get("status") == "pr_opened":
                 srec["status"] = "pr_open"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = matched_pr["number"]
                 srec["head_sha"] = matched_pr.get("headRefOid", "")
                 srec["summary"] = res.get("summary", "")[:240]
@@ -2340,6 +2453,7 @@ async def run_slice_worker(
         matched_pr = next((p for p in pr_list if p.get("headRefName") == slug), None)
         if gate.returncode == 0 and matched_pr:
             srec["status"] = "pr_open"
+            srec.pop("transient_fails", None); srec.pop("pack_fails", None)
             srec["pr"] = matched_pr["number"]
             srec["head_sha"] = matched_pr.get("headRefOid", "")
             srec["summary"] = res.get("summary", "")[:240]
@@ -2365,6 +2479,27 @@ async def run_slice_worker(
         save_state(state)
     except Exception as exc:
         reason = str(exc)[:400]
+        # Transient failures (SQLite, git, pack-flash, network) retry with capped backoff and never pause the
+        # fleet; only a failure that keeps repeating quarantines this one slice.
+        is_pack = isinstance(exc, PackFlashError)
+        kind = classify_failure_text(reason)
+        if is_pack or kind == "transient":
+            key, cap = ("pack_fails", PACK_MAX_TRIES) if is_pack else ("transient_fails", TRANSIENT_MAX_TRIES)
+            n = int(srec.get(key, 0)) + 1
+            srec[key] = n
+            if is_pack:
+                note_pack_failure(slug)
+            if n < cap:
+                wait = transient_backoff_sec(n)
+                log(f"[{slug}] transient failure ({key} {n}/{cap}) - retry in {wait}s, no quarantine: {reason[:200]}")
+                srec["status"] = "pending"
+                srec["attempts"] = max(0, srec.get("attempts", 1) - 1)
+                srec["note"] = f"transient: {reason[:160]}"
+                srec["retry_after"] = time.time() + wait
+                append_event("slice_transient_retry", {"slug": slug, "n": n, "reason": reason[:300]})
+                await release_worktree(wt, slug, archive=True)
+                save_state(state)
+                return
         log(f"[{slug}] QUARANTINED: {reason}")
         srec["status"] = "quarantined"
         srec["reason"] = reason
@@ -2418,6 +2553,7 @@ async def reconcile_state(
             if srec.get("status") != "done":
                 queue_unfinished_part(slug, int(mpr["number"]), mpr.get("body") or "", queue_path)
                 srec["status"] = "done"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = mpr["number"]
                 log(f"[reconcile] `{slug}` already merged via PR #{mpr['number']}")
                 if slug in parent_by_slug:
@@ -2478,6 +2614,7 @@ async def reconcile_state(
         elif slug in open_branches:
             if srec.get("status") not in ("done", "quarantined"):
                 srec["status"] = "pr_open"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = open_branches[slug]["number"]
         elif slug in parent_by_slug:
             # Still running in parent session if its claim exists
@@ -2677,6 +2814,72 @@ async def main(
         state_path=STATE_PATH,
     )
 
+    async def _launch_pass() -> int:
+        """Fill free worker slots (RAM guard, quota, stop/hold, deps, ownership). Returns the free slots left."""
+        nonlocal launched_count
+        stop_requested = os.path.isfile(STOP_FILE_PATH)
+        free_slots = 0
+        launched_this_tick = 0
+        if not stop_requested and not HOLD_REQUESTED and not gateway.in_quota_cooldown() and not pack_breaker_active() and (max_slices == 0 or launched_count < max_slices):
+            # Compute effective capacity respecting both runner tasks & external active worktrees
+            local_wts = count_active_local_worktrees()
+            in_flight_total = max(len(running_tasks), local_wts)
+            ram_gb = get_free_ram_gb()
+            max_workers = max_workers_override if max_workers_override > 0 else int(cfg.get("max_concurrent_workers", 5))
+            min_ram = float(cfg.get("min_free_ram_gb", 3.0))
+
+            if ram_gb < min_ram:
+                log(f"[throttle] Free RAM {ram_gb:.2f}GB < {min_ram:.1f}GB — waiting before new launch")
+            else:
+                free_slots = max(0, max_workers - in_flight_total)
+                if free_slots > 0:
+                    candidates = launch_order(queue["items"], state)
+                    for it in candidates:
+                        if free_slots <= 0:
+                            break
+                        if max_slices > 0 and launched_count >= max_slices:
+                            break
+                        s = it["slug"]
+                        if s in running_tasks.values():
+                            continue
+                        st = state["slices"].get(s, {}).get("status", "pending")
+                        if st != "pending":
+                            continue
+                        if float(state["slices"].get(s, {}).get("retry_after") or 0) > time.time():
+                            continue  # transient-failure backoff
+                        if gateway.item_in_quota_cooldown("worker", it):  # e.g. a Sonnet slice during a Claude cap
+                            continue
+                        # Check DAG dependencies, from disk: a merge since this tick's reload may have put an
+                        # unfinished part in front of this slice
+                        disk_items = load_json_file(queue_path, queue)["items"]
+                        it = next((x for x in disk_items if x["slug"] == s), it)
+                        unmet = [
+                            d for d in it.get("depends_on", [])
+                            if state["slices"].get(d, {}).get("status") != "done"
+                        ]
+                        if unmet:
+                            continue
+                        # Check live file ownership (open PRs + active claims)
+                        ok, _why = await check_owned_blocking(it.get("files", []))
+                        if not ok:
+                            continue
+                        # Double-check RAM before each individual launch
+                        if get_free_ram_gb() < min_ram:
+                            log("[throttle] RAM dipped below threshold mid-batch; pausing further spawns")
+                            break
+
+                        task = asyncio.create_task(
+                            run_slice_worker(it, cfg, state, pack_lock, gateway=gateway, queue_path=queue_path)
+                        )
+                        running_tasks[task] = s
+                        launched_count += 1
+                        launched_this_tick += 1
+                        free_slots -= 1
+                        log(f"[schedule] Dispatched `{s}` (P{it.get('priority', 2)}) — active runner tasks: {len(running_tasks)}")
+                        # Brief stagger so pack-flash.py claim writes serialize cleanly
+                        await asyncio.sleep(5)
+        return free_slots
+
     while time.monotonic() < deadline:
         refill_done = refill_mgr.poll_task(log)
         if refill_done and refill_done.get("added_count", 0) > 0:
@@ -2721,64 +2924,7 @@ async def main(
 
         # 2. Launch unblocked slices if stop switch not set, not cooling down on quota, and slots + RAM available
         stop_requested = os.path.isfile(STOP_FILE_PATH)
-        free_slots = 0
-        launched_this_tick = 0
-        if not stop_requested and not HOLD_REQUESTED and not gateway.in_quota_cooldown() and (max_slices == 0 or launched_count < max_slices):
-            # Compute effective capacity respecting both runner tasks & external active worktrees
-            local_wts = count_active_local_worktrees()
-            in_flight_total = max(len(running_tasks), local_wts)
-            ram_gb = get_free_ram_gb()
-            max_workers = max_workers_override if max_workers_override > 0 else int(cfg.get("max_concurrent_workers", 5))
-            min_ram = float(cfg.get("min_free_ram_gb", 3.0))
-
-            if ram_gb < min_ram:
-                log(f"[throttle] Free RAM {ram_gb:.2f}GB < {min_ram:.1f}GB — waiting before new launch")
-            else:
-                free_slots = max(0, max_workers - in_flight_total)
-                if free_slots > 0:
-                    candidates = launch_order(queue["items"], state)
-                    for it in candidates:
-                        if free_slots <= 0:
-                            break
-                        if max_slices > 0 and launched_count >= max_slices:
-                            break
-                        s = it["slug"]
-                        if s in running_tasks.values():
-                            continue
-                        st = state["slices"].get(s, {}).get("status", "pending")
-                        if st != "pending":
-                            continue
-                        if gateway.item_in_quota_cooldown("worker", it):  # e.g. a Sonnet slice during a Claude cap
-                            continue
-                        # Check DAG dependencies, from disk: a merge since this tick's reload may have put an
-                        # unfinished part in front of this slice
-                        disk_items = load_json_file(queue_path, queue)["items"]
-                        it = next((x for x in disk_items if x["slug"] == s), it)
-                        unmet = [
-                            d for d in it.get("depends_on", [])
-                            if state["slices"].get(d, {}).get("status") != "done"
-                        ]
-                        if unmet:
-                            continue
-                        # Check live file ownership (open PRs + active claims)
-                        ok, _why = await check_owned_blocking(it.get("files", []))
-                        if not ok:
-                            continue
-                        # Double-check RAM before each individual launch
-                        if get_free_ram_gb() < min_ram:
-                            log("[throttle] RAM dipped below threshold mid-batch; pausing further spawns")
-                            break
-
-                        task = asyncio.create_task(
-                            run_slice_worker(it, cfg, state, pack_lock, gateway=gateway, queue_path=queue_path)
-                        )
-                        running_tasks[task] = s
-                        launched_count += 1
-                        launched_this_tick += 1
-                        free_slots -= 1
-                        log(f"[schedule] Dispatched `{s}` (P{it.get('priority', 2)}) — active runner tasks: {len(running_tasks)}")
-                        # Brief stagger so pack-flash.py claim writes serialize cleanly
-                        await asyncio.sleep(5)
+        free_slots = await _launch_pass()
 
         write_status_md(queue, state, open_prs, set(running_tasks.values()), gateway=gateway)
 
@@ -2856,6 +3002,11 @@ async def main(
                         dt.result()
                     except Exception as exc:
                         log(f"[warn] Task `{slug_done}` raised unhandled exception: {exc}")
+                    # Backfill the freed slot right away (same RAM/quota/ownership guards) instead of after the next reconcile+drain
+                    try:
+                        await _launch_pass()
+                    except Exception as exc:
+                        log(f"[warn] Backfill launch after `{slug_done}` raised error: {exc}")
         else:
             sleep_for = min(poll_sec, gateway.quota_remaining_sec()) if gateway.in_quota_cooldown() else poll_sec
             await asyncio.sleep(max(10, sleep_for))

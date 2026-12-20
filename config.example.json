@@ -88,5 +88,8 @@
         "overloaded"
       ]
     }
-  ]
+  ],
+  "opencode_worker_config": "${root}/config/opencode.worker.json",
+  "worker_prompt_rules": "${root}/config/worker-prompt-rules.md",
+  "nopch_default_file": "${root}/build/nopch-default"
 }

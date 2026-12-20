@@ -51,8 +51,9 @@ def _resolve(v, depth=0):
 
 
 # "home" may itself be "~": resolve it first, then everything else
+_RAW["root"] = ROOT
 _RAW["home"] = _norm(os.path.expanduser(_RAW.get("home", "~")))
-CFG = {k: _resolve(v) for k, v in _RAW.items() if k != "_comment"}
+CFG = {k: _resolve(v) for k, v in _RAW.items() if k not in ("_comment",)}
 
 
 def get(key, default=None):
@@ -88,6 +89,8 @@ QT_PREFIX = CFG["qt_prefix"]
 CCACHE_EXE = CFG["ccache_exe"]
 CCACHE_DIR = CFG.get("ccache_dir", "")
 PYTHONW = CFG["pythonw_exe"]
+OPENCODE_WORKER_CONFIG = CFG["opencode_worker_config"]
+WORKER_PROMPT_RULES = CFG["worker_prompt_rules"]
 BRAIN_DIR = CFG["brain_dir"]
 CLAUDE_PROJECTS_DIR = CFG["claude_projects_dir"]
 LOCAL_LLM_PS1 = CFG["local_llm_ps1"]

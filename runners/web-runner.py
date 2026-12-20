@@ -42,6 +42,7 @@ from agent_gateway import (
     ModelGateway,
     QuotaExhaustedError,
     WorkerStalledError,
+    classify_failure_text,
     check_external_pr_reviews,
     disarm_stale_ar_sessions,
     verify_pr_merge_safe,
@@ -1375,6 +1376,7 @@ async def drain_open_prs(
                     )
                     srec = state["slices"].setdefault(branch, {})
                     srec["status"] = "done"
+                    srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                     srec["pr"] = num
                     srec["merged_sha"] = head_sha
                     await release_web_worktree(srec.get("worktree"))
@@ -1444,6 +1446,28 @@ async def drain_open_prs(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Transient retry + worker rules hook (reliability 2026-12-20)
+# ---------------------------------------------------------------------------
+
+TRANSIENT_MAX_TRIES = 6
+WORKER_RULES_PATH = _cfg.WORKER_PROMPT_RULES
+
+
+def transient_backoff_sec(tries: int) -> int:
+    return int(min(600, 30 * (2 ** max(0, tries - 1))))
+
+
+def worker_prompt_rules() -> str:
+    """Extra worker rules maintained in worker-prompt-rules.md (read at each dispatch; absent file = none)."""
+    try:
+        with open(WORKER_RULES_PATH, encoding="utf-8") as f:
+            txt = f.read().strip()
+    except OSError:
+        return ""
+    return ("\n\nADDITIONAL WORKER RULES:\n" + txt) if txt else ""
+
+
 async def run_web_slice_worker(
     item: dict[str, Any],
     cfg: dict[str, Any],
@@ -1493,12 +1517,17 @@ async def run_web_slice_worker(
             "STRICT RULES:\n"
             "- Stay strictly inside the planned scope. Never add card-name branches or modify `vendor/cockatrice` unless the slice explicitly asks for a submodule bump.\n"
             "- NEVER modify or commit `.slice-active` or `packages/webatrice/public/version.txt`.\n"
-            "- This run has no web search or internet access: never request Web Search; use the local repo, files and tools only.\n"
+            "- Web search, web fetch and interactive questions are DISABLED in this run (they cannot be answered and abort the run): never call WebSearch, WebFetch or a question tool; use the local repo, files and shell only.\n"
+            "- Batch reads: read several files per step and prefer grep over re-reading; do not re-read a file you already have.\n"
+            "- Shell calls running npm/vitest/tsc/eslint through `web-slot.sh` MUST pass `timeout: 600000` (ms) in the shell tool call; the default is too short.\n"
+            "- Commit locally after each green test run so progress is never lost.\n"
+            "- Keep context small: once your context passes roughly 150k tokens, stop exploring, commit what works, and finish the slice or report status='blocked' with a clear summary.\n"
             "- Any TSX component adding Tailwind `transition-*` / `animate-*` utility classes MUST keep `board-motion` on the animation owner so `board-motion-guard.spec.ts` passes.\n"
             "- If you modify `packages/webatrice/**/*.i18n.json`, regenerate `packages/webatrice/src/i18n-default.json` via `npm run -w @autotrice/web translate` (never hand-edit `i18n-default.json`) and pass `i18n:check`.\n"
             "- Keep LF line endings. NEVER include `Co-Authored-By` or `Generated with` lines in commits or PR bodies. NEVER force-push.\n"
             f"- Push branch `{slug}` to `{fork_remote}` and open a PR against `{repo}` (`gh pr create -R {repo} --base {base_branch} --head {head_ref} ...`). Do NOT merge the PR.\n"
             "- Always end by returning the required structured JSON receipt."
+            + worker_prompt_rules()
         )
 
         worker = gw.create_session(
@@ -1512,6 +1541,12 @@ async def run_web_slice_worker(
             slug=slug,
             watch_transcript=True,
         )
+        if hasattr(worker, "on_session"):
+            def _persist_session(sid: str, lane: Any, _rec: dict[str, Any] = srec) -> None:
+                _rec["cid"] = sid
+                _rec["lane"] = lane
+                save_state(state)
+            worker.on_session = _persist_session
 
         turn1_prompt = (
             f"{spec_doc_note}"
@@ -1530,12 +1565,23 @@ async def run_web_slice_worker(
         )
 
         log(f"[{slug}] Launching {worker_spec['backend']}:{worker_spec['model']} worker in {wt}")
+        nudge_kw: dict[str, Any] = {}
+        if worker_spec["backend"] == "opencode" and int(cfg.get("nudge_after_sec", 3600)) > 0:
+            nudge_kw = {
+                "nudge_after_sec": int(cfg.get("nudge_after_sec", 3600)),
+                "nudge_prompt": (
+                    "TIME CHECK: you have been working about an hour and the hard limit is near. Stop exploring now. "
+                    f"Run the verification once, commit (LF only), push `{slug}`, open the PR, and finish. "
+                    "If it cannot be done, commit and push what works and report status='blocked' with a precise summary."
+                ),
+            }
         res = await worker(
             turn1_prompt,
             timeout_sec=cfg["worker_timeout_sec"],
             stall_timeout_sec=int(cfg.get("stall_timeout_sec", 900)),
             wt=wt,
             slug=slug,
+            **nudge_kw,
         )
         srec["cid"] = worker.conversation_id or ""
         save_state(state)
@@ -1558,6 +1604,7 @@ async def run_web_slice_worker(
                 )
                 if hygiene_ok:
                     srec["status"] = "pr_open"
+                    srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                     srec["pr"] = matched_pr["number"]
                     srec["head_sha"] = matched_pr.get("headRefOid", "")
                     srec["summary"] = res.get("summary", "")[:240]
@@ -1597,6 +1644,7 @@ async def run_web_slice_worker(
             )
             if hygiene_ok:
                 srec["status"] = "pr_open"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = matched_pr["number"]
                 srec["head_sha"] = matched_pr.get("headRefOid", "")
                 srec["summary"] = res.get("summary", "")[:240]
@@ -1619,6 +1667,20 @@ async def run_web_slice_worker(
         save_state(state)
     except Exception as exc:
         reason = str(exc)[:400]
+        if classify_failure_text(reason) == "transient":
+            n = int(srec.get("transient_fails", 0)) + 1
+            srec["transient_fails"] = n
+            if n < TRANSIENT_MAX_TRIES:
+                wait = transient_backoff_sec(n)
+                log(f"[{slug}] transient failure (transient_fails {n}/{TRANSIENT_MAX_TRIES}) - retry in {wait}s, no quarantine: {reason[:200]}")
+                srec["status"] = "pending"
+                srec["attempts"] = max(0, srec.get("attempts", 1) - 1)
+                srec["note"] = f"transient: {reason[:160]}"
+                srec["retry_after"] = time.time() + wait
+                append_event("web_slice_transient_retry", {"slug": slug, "n": n, "reason": reason[:300]})
+                await release_web_worktree(wt)
+                save_state(state)
+                return
         log(f"[{slug}] QUARANTINED: {reason}")
         srec["status"] = "quarantined"
         srec["reason"] = reason
@@ -1657,6 +1719,7 @@ async def reconcile_state(
             mpr = merged_branches[slug]
             if srec.get("status") != "done":
                 srec["status"] = "done"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = mpr["number"]
                 srec["merged_sha"] = mpr.get("headRefOid", "")
                 log(f"[reconcile] `{slug}` already merged via PR #{mpr['number']}")
@@ -1664,6 +1727,7 @@ async def reconcile_state(
         elif slug in open_branches:
             if srec.get("status") not in ("done", "quarantined"):
                 srec["status"] = "pr_open"
+                srec.pop("transient_fails", None); srec.pop("pack_fails", None)
                 srec["pr"] = open_branches[slug]["number"]
         elif clear_orphaned_running and srec.get("status") == "running":
             srec["status"] = "pending"
@@ -1903,6 +1967,60 @@ async def main(
         state_path=STATE_PATH,
     )
 
+    async def _launch_pass() -> int:
+        """Fill free worker slots (RAM guard, quota, stop/hold, deps). Returns the free slots left."""
+        nonlocal launched_count
+        stop_requested = os.path.isfile(STOP_FILE_PATH)
+        free_slots = 0
+        if not stop_requested and not HOLD_REQUESTED and not gateway.in_quota_cooldown() and (max_slices == 0 or launched_count < max_slices):
+            local_wts = count_active_web_worktrees()
+            in_flight_total = max(len(running_tasks), local_wts)
+            ram_gb = get_free_ram_gb()
+            max_workers = max_workers_override if max_workers_override > 0 else int(cfg.get("max_concurrent_workers", 3))
+            min_ram = float(cfg.get("min_free_ram_gb", 3.0))
+
+            if ram_gb < min_ram:
+                log(f"[throttle] Free RAM {ram_gb:.2f}GB < {min_ram:.1f}GB — waiting before new launch")
+            else:
+                free_slots = max(0, max_workers - in_flight_total)
+                if free_slots > 0:
+                    candidates = sorted(
+                        queue["items"],
+                        key=lambda x: (int(x.get("priority", 1)), queue["items"].index(x)),
+                    )
+                    for it in candidates:
+                        if free_slots <= 0:
+                            break
+                        if max_slices > 0 and launched_count >= max_slices:
+                            break
+                        s = it["slug"]
+                        if s in running_tasks.values():
+                            continue
+                        st = state["slices"].get(s, {}).get("status", "pending")
+                        if st != "pending":
+                            continue
+                        if float(state["slices"].get(s, {}).get("retry_after") or 0) > time.time():
+                            continue  # transient-failure backoff
+                        unmet = [
+                            d for d in it.get("depends_on", [])
+                            if state["slices"].get(d, {}).get("status") != "done"
+                        ]
+                        if unmet:
+                            continue
+                        if get_free_ram_gb() < min_ram:
+                            log("[throttle] RAM dipped below threshold mid-batch; pausing further spawns")
+                            break
+
+                        task = asyncio.create_task(
+                            run_web_slice_worker(it, cfg, state, git_lock, gateway=gateway)
+                        )
+                        running_tasks[task] = s
+                        launched_count += 1
+                        free_slots -= 1
+                        log(f"[schedule] Dispatched `{s}` — active web workers: {len(running_tasks)}")
+                        await asyncio.sleep(3)
+        return free_slots
+
     while time.monotonic() < deadline:
         refill_done = refill_mgr.poll_task(log)
         if refill_done and refill_done.get("added_count", 0) > 0:
@@ -1941,52 +2059,7 @@ async def main(
             await asyncio.sleep(1)
 
         stop_requested = os.path.isfile(STOP_FILE_PATH)
-        free_slots = 0
-        if not stop_requested and not HOLD_REQUESTED and not gateway.in_quota_cooldown() and (max_slices == 0 or launched_count < max_slices):
-            local_wts = count_active_web_worktrees()
-            in_flight_total = max(len(running_tasks), local_wts)
-            ram_gb = get_free_ram_gb()
-            max_workers = max_workers_override if max_workers_override > 0 else int(cfg.get("max_concurrent_workers", 3))
-            min_ram = float(cfg.get("min_free_ram_gb", 3.0))
-
-            if ram_gb < min_ram:
-                log(f"[throttle] Free RAM {ram_gb:.2f}GB < {min_ram:.1f}GB — waiting before new launch")
-            else:
-                free_slots = max(0, max_workers - in_flight_total)
-                if free_slots > 0:
-                    candidates = sorted(
-                        queue["items"],
-                        key=lambda x: (int(x.get("priority", 1)), queue["items"].index(x)),
-                    )
-                    for it in candidates:
-                        if free_slots <= 0:
-                            break
-                        if max_slices > 0 and launched_count >= max_slices:
-                            break
-                        s = it["slug"]
-                        if s in running_tasks.values():
-                            continue
-                        st = state["slices"].get(s, {}).get("status", "pending")
-                        if st != "pending":
-                            continue
-                        unmet = [
-                            d for d in it.get("depends_on", [])
-                            if state["slices"].get(d, {}).get("status") != "done"
-                        ]
-                        if unmet:
-                            continue
-                        if get_free_ram_gb() < min_ram:
-                            log("[throttle] RAM dipped below threshold mid-batch; pausing further spawns")
-                            break
-
-                        task = asyncio.create_task(
-                            run_web_slice_worker(it, cfg, state, git_lock, gateway=gateway)
-                        )
-                        running_tasks[task] = s
-                        launched_count += 1
-                        free_slots -= 1
-                        log(f"[schedule] Dispatched `{s}` — active web workers: {len(running_tasks)}")
-                        await asyncio.sleep(3)
+        free_slots = await _launch_pass()
 
         write_status_md(queue, state, open_prs, set(running_tasks.values()), gateway=gateway)
 
@@ -2065,6 +2138,10 @@ async def main(
                         dt.result()
                     except Exception as exc:
                         log(f"[warn] Task `{slug_done}` raised unhandled exception: {exc}")
+                    try:  # backfill the freed slot right away (same RAM/quota guards)
+                        await _launch_pass()
+                    except Exception as exc:
+                        log(f"[warn] Backfill launch after `{slug_done}` raised error: {exc}")
         else:
             sleep_for = min(poll_sec, gateway.quota_remaining_sec()) if gateway.in_quota_cooldown() else poll_sec
             await asyncio.sleep(max(10, sleep_for))

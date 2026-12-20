@@ -83,6 +83,9 @@ for wt in $(git worktree list --porcelain | awk '/^worktree/{print $2}'); do
   t=$(stat -c %Y "$wt/build/.ninja_log" 2>/dev/null || echo 0)
   # Builds already at debug level 0 sort first: reusing one is incremental (FLOW-REVIEW 2026-12-07).
   grep -q '^COCKATRICE_DEBUG_INFO_LEVEL:STRING=0$' "$wt/build/CMakeCache.txt" 2>/dev/null && t=$((t + 10000000000))
+  # A no-PCH build is worth a day of freshness: PCH builds are reconfigured to no-PCH by quiet-build.sh
+  # on first use, which costs a full (mostly ccache-hit) rebuild.
+  grep -q '^CMAKE_DISABLE_PRECOMPILE_HEADERS:[A-Z]*=ON$' "$wt/build/CMakeCache.txt" 2>/dev/null && t=$((t + 86400))
   cands+=("$t $wt")
 done
 claim_worktree() {

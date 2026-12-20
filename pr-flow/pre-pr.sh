@@ -84,8 +84,9 @@ if [ -z "$mb" ]; then
   exit 2
 fi
 
-# 3. Merge base unless --stacked, then build/test if requested or build/build.ninja exists.
-ran_targets_in_merge=0
+# 3. Merge base unless --stacked. One merge, then ONE build and ONE test run for everything the gate needs
+#    (named slice targets plus the rules sweep), instead of up to three separate build/test passes.
+merged=0
 if [ "$stacked" -eq 0 ]; then
   base_head=$(git rev-parse "commander/$base" 2>/dev/null || true)
   if [ -n "$base_head" ] && [ "$mb" != "$base_head" ]; then
@@ -95,46 +96,36 @@ if [ "$stacked" -eq 0 ]; then
       git merge --abort 2>/dev/null || true
       exit 3
     fi
-    if [ ${#test_targets[@]} -gt 0 ] || [ -f "$wt/build/build.ninja" ]; then
-      bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" "${test_targets[@]}" || exit $?
-      if [ ${#test_targets[@]} -gt 0 ]; then
-        bash "$AGENT_RUNNER_ROOT/build/quiet-test.sh" "$wt" "${test_targets[@]}" || exit $?
-        ran_targets_in_merge=1
-      fi
-    fi
+    merged=1
     mb=$(git merge-base HEAD "commander/$base" 2>/dev/null || true)
   fi
 fi
 
-# 3a. No merge happened (base already merged, or --stacked): the named targets still have to be built and run.
-if [ "$ran_targets_in_merge" -eq 0 ] && [ ${#test_targets[@]} -gt 0 ]; then
-  bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" "${test_targets[@]}" || exit $?
-  bash "$AGENT_RUNNER_ROOT/build/quiet-test.sh" "$wt" "${test_targets[@]}" || exit $?
-  ran_targets_in_merge=1
+# 3a. Rules regression sweep targets (when rules or server game files changed). Merged into the single run below.
+#     pre-pr's sweep is these three; warm-pool.sh also warms gap_guard_test, which this gate does not run.
+changed_files=$(git diff --name-only "$mb" HEAD)
+build_targets=("${test_targets[@]}")
+if [ "$no_rules_sweep" -eq 0 ] && [ -f "$wt/build/build.ninja" ] && printf '%s\n' "$changed_files" | grep -qE '^(libcockatrice_rules|libcockatrice_network)/'; then
+  for st in card_script_test expr_eval_test valid_selector_test; do
+    dup=0
+    for tt in "${build_targets[@]}"; do
+      [ "$tt" = "$st" ] && { dup=1; break; }
+    done
+    [ "$dup" -eq 0 ] && build_targets+=("$st")
+  done
 fi
 
-# 3b. Fast local rules regression sweep when rules or server game files changed.
-changed_files=$(git diff --name-only "$mb" HEAD)
-if [ "$no_rules_sweep" -eq 0 ] && [ -f "$wt/build/build.ninja" ] && printf '%s\n' "$changed_files" | grep -qE '^(libcockatrice_rules|libcockatrice_network)/'; then
-  sweep_targets=()
-  for st in card_script_test expr_eval_test valid_selector_test; do
-    already_ran=0
-    if [ "$ran_targets_in_merge" -eq 1 ]; then
-      for tt in "${test_targets[@]}"; do
-        if [ "$tt" = "$st" ]; then
-          already_ran=1
-          break
-        fi
-      done
-    fi
-    if [ "$already_ran" -eq 0 ]; then
-      sweep_targets+=("$st")
-    fi
-  done
-  if [ ${#sweep_targets[@]} -gt 0 ]; then
-    bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" "${sweep_targets[@]}" || exit $?
-    bash "$AGENT_RUNNER_ROOT/build/quiet-test.sh" "$wt" "${sweep_targets[@]}" || exit $?
+# 3b. Build once, test once. After a merge with no named targets the old gate built the whole tree
+#     (compile check of the merged result); keep that, then run only the sweep tests.
+if [ ${#test_targets[@]} -gt 0 ] || [ ${#build_targets[@]} -gt 0 ]; then
+  if [ "$merged" -eq 1 ] && [ ${#test_targets[@]} -eq 0 ] && [ -f "$wt/build/build.ninja" ]; then
+    bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" || exit $?
+  else
+    bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" "${build_targets[@]}" || exit $?
   fi
+  bash "$AGENT_RUNNER_ROOT/build/quiet-test.sh" "$wt" "${build_targets[@]}" || exit $?
+elif [ "$merged" -eq 1 ] && [ -f "$wt/build/build.ninja" ]; then
+  bash "$AGENT_RUNNER_ROOT/build/quiet-build.sh" "$wt" || exit $?
 fi
 
 # 4. Run clang-format 18.x (same discovery logic as finish-slice.sh).

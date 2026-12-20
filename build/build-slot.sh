@@ -339,8 +339,10 @@ else
     esac
     ccache_win=$(cygpath -m "$ccache_bin" 2>/dev/null || echo "$ccache_bin")
     export CCACHE_DIR="${CCACHE_DIR:-$AGENT_RUNNER_CCACHE_DIR}"
-    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-80G}"
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-40G}"
     export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
+    # QT_TESTCASE_* carry the absolute worktree path on every test TU; they are unused (gtest).
+    export CCACHE_IGNOREOPTIONS="${CCACHE_IGNOREOPTIONS:--DQT_TESTCASE_BUILDDIR=* -DQT_TESTCASE_SOURCEDIR=*}"
     export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros,include_file_mtime,include_file_ctime}"
     export CCACHE_DEPEND="${CCACHE_DEPEND:-1}"
     if [ -z "${CCACHE_BASEDIR:-}" ]; then

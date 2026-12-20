@@ -1,0 +1,11 @@
+# Example ccache.conf for the build slots. Copy to $CCACHE_DIR/ccache.conf (see ccache_dir in config.example.json).
+# build-slot.sh exports the same values as env defaults (CCACHE_MAXSIZE, CCACHE_IGNOREOPTIONS), so this file is optional.
+
+# Shared cache size across all worktrees.
+max_size = 40G
+compression = true
+sloppiness = pch_defines,time_macros
+depend_mode = true
+# QT_TESTCASE_* carry the absolute worktree path on every test TU and are unused (gtest); ignoring them
+# lets identical sources hit the cache from different worktrees.
+ignore_options = -DQT_TESTCASE_BUILDDIR=* -DQT_TESTCASE_SOURCEDIR=*

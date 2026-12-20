@@ -89,7 +89,10 @@ def level0(p):
     try: return 'COCKATRICE_DEBUG_INFO_LEVEL:STRING=0\n' in open(p+'/build/CMakeCache.txt',errors='replace').read()
     except OSError: return False
 pool=[x for x in builds if x[2]=='finished' and os.path.exists(x[1]+'/build/build.ninja') and level0(x[1])]
-warm={x[1] for x in sorted(pool,key=lambda x:os.path.getmtime(x[1]+'/build/build.ninja'))[-5:]}
+def nopch(p):  # no-PCH builds stay in the pool first: a PCH build costs a reconfigure + rebuild to reuse
+    try: return 'CMAKE_DISABLE_PRECOMPILE_HEADERS:' in (c:=open(p+'/build/CMakeCache.txt',errors='replace').read()) and bool(re.search(r'^CMAKE_DISABLE_PRECOMPILE_HEADERS:[A-Z]*=ON$',c,re.M))
+    except OSError: return False
+warm={x[1] for x in sorted(pool,key=lambda x:(nopch(x[1]),os.path.getmtime(x[1]+'/build/build.ninja')))[-5:]}
 builds=[x for x in builds if x[1] not in warm]; gone=[x for x in gone if x[1] not in warm]
 BUDGET=arg('--budget',300); start=time.time()  # seconds per pass, 0 = unlimited
 def spent(): return BUDGET and time.time()-start>BUDGET

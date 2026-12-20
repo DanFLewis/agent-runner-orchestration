@@ -234,6 +234,67 @@ def cmake_insert_hint(
     return hints
 
 
+ERR_LOG = os.path.join(HERE, "logs", "pack-flash-errors.log")
+EXIT_TRANSIENT = 4  # the runner retries these with backoff instead of quarantining the slice
+
+
+def log_pack_error(where: str, exc: BaseException) -> str:
+    """Append the full traceback to logs/pack-flash-errors.log; return the formatted text."""
+    import datetime
+    import traceback
+
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    try:
+        os.makedirs(os.path.dirname(ERR_LOG), exist_ok=True)
+        with open(ERR_LOG, "a", encoding="utf-8", errors="replace") as f:
+            f.write(f"=== {datetime.datetime.now().isoformat(timespec='seconds')} pid={os.getpid()} argv={sys.argv[1:]}\n")
+            f.write(f"where: {where}\n{tb}\n")
+    except OSError:
+        pass
+    return tb
+
+
+def list_repo_files_retry(ps, repo: str, ref: str, wt: str | None) -> list[str]:
+    """ps.list_repo_files with retries (ref/index lock races with concurrent fetches) and ref fallbacks."""
+    import time
+
+    last: BaseException | None = None
+    refs = [ref] + [r for r in ("origin/develop", "HEAD") if r != ref]
+    for attempt in range(4):
+        for r in refs if attempt >= 2 else refs[:1]:
+            try:
+                return ps.list_repo_files(repo, r, wt)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                log_pack_error(f"list_repo_files(repo={repo}, ref={r}) attempt {attempt + 1}", exc)
+        time.sleep(1.5 * (attempt + 1))
+    assert last is not None
+    raise last
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return isinstance(exc, (OSError, subprocess.SubprocessError)) or any(
+        k in msg
+        for k in ("git ls-tree failed", "index.lock", "unable to", "timed out", "recycle-worktree.sh failed",
+                  "could not", "permission denied", "being used by another process", "cannot lock ref")
+    )
+
+
+def run_guarded() -> int:
+    """main() with full-traceback logging. A failure only ever affects this one slice invocation."""
+    try:
+        return main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001
+        tb = log_pack_error("main", exc)
+        # Root cause first so the runner's truncated stderr capture shows it, then the traceback.
+        print(f"pack-flash error: {type(exc).__name__}: {str(exc)[:400]}", file=sys.stderr)
+        print(tb, file=sys.stderr)
+        return EXIT_TRANSIENT if is_transient_error(exc) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compile <= 32 KB Flash-ready slice pack.")
     parser.add_argument("--slug", required=True)
@@ -281,7 +342,7 @@ def main() -> int:
         + [b for b in blockers]
     )
 
-    repo_files = ps.list_repo_files(args.repo, args.ref, wt)
+    repo_files = list_repo_files_retry(ps, args.repo, args.ref, wt)
     resolved_files, missing_files = ps.resolve_files(candidate_files, repo_files)
 
     if args.prepare_worktree:
@@ -374,6 +435,20 @@ def main() -> int:
         lines.extend(["", "## Seam Anchors"])
         lines.extend(seam_lines)
 
+    # Code map (token -> file:line, plus example files). Best effort: a failure here must never
+    # fail the pack or quarantine the slice, and it must leave room under the byte cap.
+    try:
+        used = len("\n".join(lines).encode("utf-8"))
+        if used < args.max_bytes - 8000:
+            cm = ps.code_map_sections(
+                args.repo, args.ref, wt, resolved_files, ps.derive_search_tokens(combined_spec, blockers, cli_grep)
+            )
+            if cm and cm.strip() and used + len(cm.encode("utf-8")) < args.max_bytes - 6000:
+                lines.append("")
+                lines.extend(cm.rstrip("\n").split("\n"))
+    except Exception as exc:  # noqa: BLE001
+        log_pack_error("code_map_sections (ignored)", exc)
+
     if insert_hints:
         lines.extend(["", "## Test Registration Hints"])
         lines.extend(f"- {h}" for h in insert_hints)
@@ -450,4 +525,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_guarded())
