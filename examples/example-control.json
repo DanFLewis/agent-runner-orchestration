@@ -1,0 +1,15 @@
+{
+  "_comment": "Drop this file as <runner-prefix>-control.json in plans_dir (e.g. overnight-runner-control.json). The runner applies it on its next tick and archives it as *.applied-<timestamp>. All keys optional.",
+  "unquarantine_slices": [
+    "feat-add-widget-parser"
+  ],
+  "unquarantine_all_slices": false,
+  "unquarantine_prs": [
+    "123"
+  ],
+  "unquarantine_all_prs": false,
+  "retire_slices": [],
+  "retire_all_slices": false,
+  "hold": false,
+  "handoff": false
+}

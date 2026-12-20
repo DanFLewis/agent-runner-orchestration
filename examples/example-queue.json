@@ -1,0 +1,85 @@
+{
+  "config": {
+    "repo": "example-org/example-repo",
+    "base_branch": "develop",
+    "remote": "origin",
+    "max_concurrent_workers": 2,
+    "min_free_ram_gb": 2.5,
+    "worker_timeout_sec": 5400,
+    "stall_timeout_sec": 1800,
+    "fix_timeout_sec": 3600,
+    "review_timeout_sec": 1800,
+    "max_fix_turns": 2,
+    "max_ci_reruns": 1,
+    "drain_interval_sec": 90,
+    "max_runtime_hours": 12.0,
+    "claude": {
+      "worker_max_turns": 110,
+      "pr_fixer_model": "sonnet"
+    },
+    "opencode": {
+      "worker_model": "opencode-go/example-model",
+      "reviewer_model": "opencode-go/example-model",
+      "auditor_model": "opencode-go/example-model",
+      "pr_conflict_model": "opencode-go/example-model",
+      "pr_fixer_model": "opencode-go/example-model",
+      "quota_cooldown_sec": 300,
+      "json_repair_turns": 1
+    }
+  },
+  "parent_in_flight": {},
+  "items": [
+    {
+      "slug": "feat-add-widget-parser",
+      "priority": 1,
+      "kind": "feature",
+      "depends_on": [],
+      "title": "Add widget parser and unit tests",
+      "files": [
+        "src/widget/parser.cpp",
+        "src/widget/parser.h"
+      ],
+      "test_target": "widget_parser_test",
+      "sibling_tests": [],
+      "grep": "WidgetParser",
+      "spec": "IN SCOPE: implement WidgetParser::parse for the documented grammar.\nOUT OF SCOPE: serialization.",
+      "outside_waves": "Example plan row 1"
+    },
+    {
+      "slug": "feat-widget-serializer",
+      "priority": 2,
+      "kind": "feature",
+      "depends_on": [
+        "feat-add-widget-parser"
+      ],
+      "title": "Add widget serializer",
+      "files": [
+        "src/widget/serializer.cpp",
+        "src/widget/serializer.h"
+      ],
+      "test_target": "widget_serializer_test",
+      "sibling_tests": [
+        "widget_parser_test"
+      ],
+      "grep": "WidgetSerializer",
+      "spec": "IN SCOPE: round-trip parse/serialize.\nOUT OF SCOPE: new grammar features.",
+      "outside_waves": "Example plan row 2"
+    },
+    {
+      "slug": "fix-widget-null-deref",
+      "priority": 1,
+      "kind": "feature",
+      "depends_on": [],
+      "model": "claude:sonnet",
+      "title": "Fix null dereference in widget loader",
+      "files": [
+        "src/widget/loader.cpp"
+      ],
+      "test_target": "widget_loader_test",
+      "sibling_tests": [],
+      "grep": "WidgetLoader",
+      "spec": "IN SCOPE: guard the missing-config path and add a regression test.",
+      "outside_waves": "Bug report example"
+    }
+  ]
+}

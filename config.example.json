@@ -1,0 +1,92 @@
+{
+  "_comment": "Copy to config.json and edit. Point AGENT_RUNNER_CONFIG at it. ${key} references other keys. Missing keys fall back to this file's defaults.",
+  "home": "~",
+  "projects_dir": "${home}/projects",
+  "plans_dir": "${projects_dir}/agent-plans",
+  "logs_dir": "${plans_dir}/logs",
+  "backups_dir": "${plans_dir}/backups",
+  "worktree_root": "${projects_dir}",
+  "cockatrice_repo": "${projects_dir}/cockatrice",
+  "webatrice_repo": "${projects_dir}/webatrice",
+  "wiki_dir": "${projects_dir}/cockatrice-wiki",
+  "forge_cardsfolder": "${projects_dir}/forge-cards/forge-gui/res/cardsfolder",
+  "replacements_dir": "${projects_dir}/cockatrice-replacements",
+  "vcpkg_toolchain": "${cockatrice_repo}/vcpkg/scripts/buildsystems/vcpkg.cmake",
+  "vcpkg_installed_dir": "${replacements_dir}/build/vcpkg_installed",
+  "qt_prefix": "C:/Qt/6.10.3/msvc2022_64",
+  "ccache_exe": "${home}/AppData/Local/Programs/ccache/ccache.exe",
+  "ccache_dir": "${home}/.cache/ccache",
+  "pythonw_exe": "${home}/AppData/Local/Programs/Python/Python313/pythonw.exe",
+  "clang_format_candidates": [
+    "${home}/AppData/Roaming/Python/Python313/Scripts/clang-format.exe",
+    "${home}/AppData/Local/Programs/Python/Python313/Scripts/clang-format.exe"
+  ],
+  "brain_dir": "${home}/.gemini/antigravity/brain",
+  "claude_projects_dir": "${home}/.claude/projects",
+  "local_llm_ps1": "${home}/.claude/tools/local-llm.ps1",
+  "repo_main": "Autotrice/autotrice",
+  "repo_web": "Autotrice/autotrice-web",
+  "repo_main_legacy_fork": "example-user/cockatrice-commander",
+  "repo_web_legacy": "example-org/webatrice",
+  "owner_login": "example-owner",
+  "legacy_contributor_login": "example-contributor",
+  "models": {
+    "agent": "opencode-go/example-model"
+  },
+  "backends": [
+    {
+      "name": "opencode",
+      "type": "opencode-json-stream",
+      "command": "${home}/AppData/Roaming/npm/node_modules/@opencode/cli/bin/opencode.exe",
+      "default_model": "opencode-go/example-model",
+      "model_prefixes": [
+        "opencode:",
+        "agent:",
+        "opencode/",
+        "opencode-go/"
+      ],
+      "model_substrings": [
+        "example-model"
+      ],
+      "lanes": 10,
+      "quota_cooldown_sec": 300,
+      "quota_patterns": [
+        "hit your limit",
+        "rate.?limit",
+        "usage limit",
+        "too many requests",
+        "\\b429\\b",
+        "overloaded"
+      ]
+    },
+    {
+      "name": "claude",
+      "type": "claude-print",
+      "command": "claude",
+      "model_names": [
+        "haiku",
+        "sonnet",
+        "opus"
+      ],
+      "models": {
+        "reviewer": "haiku",
+        "review_tiebreaker": "sonnet",
+        "auditor": "haiku",
+        "worker": "sonnet",
+        "pr_conflict": "haiku",
+        "pr_fixer": "sonnet"
+      },
+      "quota_cooldown_sec": 1800,
+      "quota_patterns": [
+        "hit your limit",
+        "rate.?limit",
+        "5-?hour",
+        "weekly limit",
+        "usage limit",
+        "too many requests",
+        "\\b429\\b",
+        "overloaded"
+      ]
+    }
+  ]
+}

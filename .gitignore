@@ -1,0 +1,9 @@
+﻿config.json
+logs/
+backups/
+state/
+*.lock
+*-state.json
+*-log.jsonl
+*-status.md
+__pycache__/
