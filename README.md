@@ -87,11 +87,15 @@ Startup validation rejects unknown `depends_on` slugs. `--dry-run` prints what w
 2. Optional read-only audit (`needs_audit`): an auditor session writes a report to `<repo-dir>/scratch/audit-<slug>.md` (reused if present) and it is appended to the context pack.
 3. Pack step, no model: under a pack lock, delete any stale branch, take a worktree through the recycle script (reuse a finished, already-built worktree if possible, else create one), write the claim file `claims/<slug>.json`, and build a context pack `.flash-pack.md` (plan row, verbatim code hunks around matching tokens, test hits, build commands). Exit code 3 means a file collision: the slice returns to `pending` with no model cost.
 4. Scaffold step, no model: write test skeletons and insert their names alphabetically into CMake lists, LF line endings only.
-5. A stateful worker session starts with a standing prompt of strict rules (scope, extra-file ownership check, no card-name branches in the original project, build only named targets, run the gate and pre-PR script, open a PR with a `## Still manual` section, never merge, always finish with a JSON receipt). The first turn: replace scaffold tests with real ones, implement, iterate on one target, then build and test all targets, gate, commit, push, open the PR. Receipt: `status` (`pr_opened` or `blocked`), `pr_number`, `head_sha`, `tests_passed`, `summary`, and for blocked `blocker` and `needed_files`.
+5. A stateful worker session starts with a standing prompt of strict rules (scope, extra-file ownership check, no card-name branches in the original project, build only named targets, run the gate and pre-PR script, open a PR with a `## Still manual` section, never merge, always finish with a JSON receipt). The text of `config/worker-prompt-rules.md` (config key `worker_prompt_rules`) is appended to that prompt. It holds speed rules: batch tool calls, read only the ranges the pack points at, build only the slice's target, and wrap up or write a handoff note at about 60 minutes. The first turn: replace scaffold tests with real ones, implement, iterate on one target, then build and test all targets, gate, commit, push, open the PR. Receipt: `status` (`pr_opened` or `blocked`), `pr_number`, `head_sha`, `tests_passed`, `summary`, and for blocked `blocker` and `needed_files`.
+   On opencode workers a wrap-up nudge fires after `nudge_after_sec` (default 3600). `opencode run` takes one prompt per process, so the gateway stops the run and continues the same session with a wrap-up instruction for the remaining time.
 6. Stall or timeout recovery: if the worker stalls or times out and the worktree has uncommitted changes or new commits, a fresh "unstick" session continues in the same worktree with the git status in its prompt. With no edits the slice fails.
 7. Verification loop (up to `max_fix_turns`, default 2): run the fast gate, list open PRs, look for one whose head branch is the slug. If the gate passes, the PR exists and the receipt says `pr_opened`, mark `pr_open`, store PR number and head SHA, release the worktree and archive the claim. Otherwise send a fix turn listing exactly what failed. A `blocked` receipt ends the loop.
 8. Failure handling:
    - Quota hit: the gateway starts a cooldown for that backend, the slice returns to `pending`, the attempt count is rolled back, and the claim is released (a kept claim would block the slug and its files forever).
+   - Transient failure (SQLite busy or locked, git lock or ref errors, a timed-out worktree command, connection resets, pack-step errors): the slice returns to `pending` with its attempt rolled back and a `retry_after` time. The backoff is 30 s doubling per try, capped at 600 s. After 6 transient failures (3 for pack-step failures) only that slice is quarantined. Transient failures never pause a backend.
+   - Pack breaker: 3 pack-step failures within 300 s across all slices point to a shared cause such as a git lock, so new dispatch pauses for 420 s.
+   - The transient and pack failure counters are cleared when a slice reaches `pr_open` or `done`.
    - Any other exception: the slice is `quarantined` with a reason and the worktree is released. If the worker said `blocked`, the runner tries to re-spec it (add the needed files) or skips it.
    Quarantine is a stop state, cleared only by a control file (section 5.3).
 
@@ -132,9 +136,10 @@ The shared copy ships these backends, all as CLI subprocesses; they are examples
 ### 4.2 Quota detection
 
 - Only error events and stderr are scanned, never the model's own text (transcripts may mention "429" legitimately).
-- opencode: any error event with HTTP status 429, or error text matching a regex for: hit your limit, rate limit, 5-hour, weekly limit, usage limit, too many requests, 429, overloaded. `database is locked` / `SQLITE_BUSY` is classified as transient (retry, no cooldown).
+- opencode: any error event with HTTP status 429, or error text matching a regex for: hit your limit, rate limit, 5-hour, weekly limit, usage limit, too many requests, 429, overloaded. The patterns come from each backend's `quota_patterns` in the config; opencode's own `provider.go-active` event also counts as quota.
 - claude: the same regex on stderr, or on stdout when the result JSON has `is_error: true`.
-- A hit raises a quota error tagged with the backend. The runner sets a cooldown for that backend only (300 s default for opencode, 1800 s for claude, configurable), increments `quota_pauses` in telemetry and logs it. A cap on one backend does not pause the other.
+- Each error is classified as `quota`, `transient` or neither. Transient errors (SQLite busy or locked, git lock errors, connection resets, cancelled input requests) are retried inside the gateway with jittered backoff (10 s doubling, capped at 120 s, up to 4 attempts, only while enough of the call's timeout is left). A retry continues the existing session rather than restarting it, and no cooldown starts.
+- A quota hit raises a quota error tagged with the backend. The runner sets a cooldown for that backend only (300 s default for opencode, 1800 s for claude, configurable), increments `quota_pauses` in telemetry and logs it. A cap on one backend does not pause the other.
 - While the primary backend is cooling down, no new slices launch; a per-item check skips only items on the capped backend. A slice caught by quota goes back to `pending` without losing an attempt.
 
 ### 4.3 Stall detection
@@ -144,11 +149,13 @@ The shared copy ships these backends, all as CLI subprocesses; they are examples
 - claude: watches the session transcript file; progress is a size change or a modification in the last 120 s. On a stall the process is killed.
 - The host-callable backend uses a watchdog that checks every 90 s.
 - A stalled worker with edits goes to a recovery session (3.2 step 6).
+- claude-CLI sessions get `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from `AGENT_RUNNER_CLAUDE_COMPACT_WINDOW` (default 200000), so long sessions compact earlier.
+- opencode worker sessions run with `OPENCODE_CONFIG` pointing at `config/opencode.worker.json` (config key `opencode_worker_config`) unless the variable is already set. It denies web search, web fetch and the question tool, so a worker cannot wait on a human or wander off to the web.
 - opencode sessions that return no valid JSON for the schema get one repair turn (`json_repair_turns`) asking for the raw object only.
 
 ### 4.4 Fallback
 
-There is no automatic switch of a failing call to another backend. The fallbacks are: pause only the capped backend and keep the other running; retry transient database errors; requeue the slice; continue a stalled worker from its partial worktree in a recovery session. To move work to another backend, change the item's model field or restart with a different `--backend`.
+There is no automatic switch of a failing call to another backend. The fallbacks are: pause only the capped backend and keep the other running; retry transient errors with backoff; requeue the slice; continue a stalled worker from its partial worktree in a recovery session. To move work to another backend, change the item's model field or restart with a different `--backend`.
 
 `gateway/usage_guard.py` is a separate pacing daemon for the claude backend. Every 2 minutes it makes a tiny call to read the 5-hour utilization. At 90% it sets the worker cap to 0 (no new slices). At 99% it also claims every open PR so no review or fix starts. It also restarts its runner if the process is missing. In the original setup it launches the older runner script; check its `RUNNER_CMD`, `WORKERS`, `NO_NEW_AT` and `STOP_AT` before use.
 
@@ -194,7 +201,7 @@ Used inside the runners and as a CLI (`--once`, `--watch`). When launchable work
 
 ### 5.7 Queue tools (`queue-tools/`)
 
-- `pack-slice.py`, `pack-fast.py`, `pack-flash.py`: zero-model context pack builders. `pack-flash.py --prepare-worktree` also claims files and takes a worktree. `pack-fast.py` requires naming the plan row or an explicit "outside waves" source.
+- `pack-slice.py`, `pack-fast.py`, `pack-flash.py`: zero-model context pack builders. Packs include a code map (token to `file:line`, plus one to three example files, about 4 KB). `--grep` adds search hits, `--no-code-map` leaves the map out and `--dry-run` prints the pack without writing anything. `pack-flash.py --prepare-worktree` also claims files and takes a worktree. `pack-fast.py` requires naming the plan row or an explicit "outside waves" source.
 - `scaffold-slice.py`: test skeletons.
 - `build-train-queue.py`: builds a queue of dependent chains ("trains") from a plan document.
 - `refill-queue.py`: an older refill script. `refill.py` replaces it.
@@ -227,11 +234,13 @@ Admission checks, in order:
 
 ### 6.3 Build wrappers (`quiet-build.sh`, `quiet-test.sh`, `compile-only.sh`)
 
-`quiet-build.sh <worktree> [targets]` writes a small batch file that loads the MSVC environment, puts Qt and CMake on PATH, runs CMake configure only when needed, then `cmake --build` through `build-slot.sh`. It reconfigures when the cache lacks the expected settings (ccache, debug-info level, linker flags, test grouping, PCH switch). Output is condensed to error lines and a short summary; the full log is `<worktree>/build/.last-build.log`. The worker prompt tells agents to name targets and never build everything. `quiet-test.sh` runs test executables with the Qt and vcpkg PATH and saves full output to `.last-test.log`. `compile-only.sh` compiles every object without linking test programs, and the pre-PR script then links only the relevant tests.
+`quiet-build.sh <worktree> [targets]` writes a small batch file that loads the MSVC environment, puts Qt and CMake on PATH, runs CMake configure only when needed, then `cmake --build` through `build-slot.sh`. It reconfigures when the cache lacks the expected settings (ccache, debug-info level, linker flags, test grouping, PCH switch). Output is condensed to error lines and a short summary; the full log is `<worktree>/build/.last-build.log`. The worker prompt tells agents to name targets and never build everything. `quiet-test.sh` runs test executables with the Qt and vcpkg PATH and saves full output to `.last-test.log`. `compile-only.sh` compiles every object without linking test programs, and the pre-PR script then links only the relevant tests. It takes its build slot with `--elastic`.
+
+PCH handling: builds default to no precompiled headers when `build/nopch-default` contains `1` (config key `nopch_default_file`; `SLICE_NO_PCH=0/1` overrides it). A build dir that still has PCH is reconfigured once. Some sources rely on the PCH for their includes, so if a no-PCH build fails on a compile or configure error in files the slice did not change, the wrapper reconfigures with PCH and retries, and marks the tree (`build/.nopch-fallback`) so it stays on PCH. Errors in the slice's own files are the worker's bug and get no fallback.
 
 ### 6.4 ccache
 
-The build wrapper passes `-DUSE_CCACHE=ON -DCCACHE_PROGRAM=<path>` when the ccache binary exists (otherwise OFF). `build-slot.sh` exports a shared `CCACHE_DIR`, `CCACHE_MAXSIZE=80G`, compression, sloppiness for PCH defines, time macros and include mtimes, `CCACHE_DEPEND=1`, and `CCACHE_BASEDIR` set to the repo top with `CCACHE_NOHASHDIR=1`, so objects hit across worktrees at different paths. A one-line file `nopch-default` (`1` = no precompiled headers) switches PCH off; the recorded reason is that ccache disables base-dir rewriting for any MSVC compile that uses a PCH, so those objects never hit across worktrees. Per-run overrides: `SLICE_NO_CCACHE=1`, `SLICE_NO_PCH=1`, `SLICE_GROUP_TESTS=1`, `SLICE_DEBUG_INFO=1`.
+The build wrapper passes `-DUSE_CCACHE=ON -DCCACHE_PROGRAM=<path>` when the ccache binary exists (otherwise OFF). `build-slot.sh` exports a shared `CCACHE_DIR`, `CCACHE_MAXSIZE=40G`, `CCACHE_IGNOREOPTIONS` for the per-worktree `QT_TESTCASE_BUILDDIR`/`QT_TESTCASE_SOURCEDIR` defines (otherwise every test object misses across worktrees), compression, sloppiness for PCH defines, time macros and include mtimes, `CCACHE_DEPEND=1`, and `CCACHE_BASEDIR` set to the repo top with `CCACHE_NOHASHDIR=1`, so objects hit across worktrees at different paths. A one-line file `nopch-default` (`1` = no precompiled headers) switches PCH off; the recorded reason is that ccache disables base-dir rewriting for any MSVC compile that uses a PCH, so those objects never hit across worktrees. `build/ccache.conf.example` shows the same settings as a `ccache.conf`. Per-run overrides: `SLICE_NO_CCACHE=1`, `SLICE_NO_PCH=1`, `SLICE_GROUP_TESTS=1`, `SLICE_DEBUG_INFO=1`.
 
 ### 6.5 Worktrees (`worktrees/`)
 
@@ -248,7 +257,7 @@ The marker file `.slice-active` in a worktree says an agent is using it; every c
 
 ## 7. PR flow (`pr-flow/`)
 
-Route: worker pre-checks (`flash-gate.py`, under a second; then `pre-pr.sh`), push to a named remote, PR against the base branch. `pre-pr.sh` checks a clean tree, merges the base, builds and tests the named targets, runs clang-format (a pinned major version), and hard-fails on edits to a protected coverage doc, an increase in CR bytes, attribution trailers, and protocol numbering problems. `finish-slice.sh` bundles the post-PR checklist. `pr-preflight.sh` classifies open PRs with no model (gate, fast-track green, CI pending, needs local, deferred, skip). `post-status.sh` posts a one-line pipeline status to a GitHub issue. `pr-audit-diff.py` is the deterministic gate used by the drain, and also simulates merge-tree conflicts.
+Route: worker pre-checks (`flash-gate.py`, under a second; then `pre-pr.sh`), push to a named remote, PR against the base branch. `pre-pr.sh` checks a clean tree, merges the base once, then does one build and one test run covering everything the gate needs, runs clang-format (a pinned major version), and hard-fails on edits to a protected coverage doc, an increase in CR bytes, attribution trailers, and protocol numbering problems. `finish-slice.sh` bundles the post-PR checklist. `pr-preflight.sh` classifies open PRs with no model (gate, fast-track green, CI pending, needs local, deferred, skip). `post-status.sh` posts a one-line pipeline status to a GitHub issue. `pr-audit-diff.py` is the deterministic gate used by the drain, and also simulates merge-tree conflicts.
 
 ## 8. Claims
 
@@ -274,6 +283,7 @@ Config keys to change first (all in `config.json`, or in the queue file's `confi
 | Paths | repo dir, main repo, web repo, projects root, Git Bash path, Python and `pythonw` paths, agent CLI binaries, opencode data/state homes, claude projects folder (stall detection), ccache binary and cache dir, Qt prefix, vcvars path, vcpkg toolchain and installed dir, card or fixture data folder used by the pack builder, optional wiki checkout |
 | GitHub | `repo`, `remote`, `fork_remote`, `fork_owner`, `upstream_remote`, `base_branch`, status-issue number, repo-to-checkout map in `pr-audit-diff.py` |
 | Models | per-role models (`worker_model`, `reviewer_model`, `auditor_model`, `pr_conflict_model`, `pr_fixer_model`, `review_tiebreaker_model`) in the `opencode` and `claude` sections; per-item `model` in the queue |
+| Worker setup | `opencode_worker_config`, `worker_prompt_rules`, `nopch_default_file`, `nudge_after_sec` (in the queue's `config` block) |
 | Limits | `max_concurrent_workers`, `min_free_ram_gb`, `worker_timeout_sec`, `stall_timeout_sec`, `fix_timeout_sec`, `review_timeout_sec`, `max_fix_turns`, `max_runtime_hours`, `quota_cooldown_sec`, `drain_interval_sec`, opencode lanes count, `BUILD_SLOTS`, `ELASTIC_MAX_JOBS`, `MIN_FREE_COMMIT_GB`, `PER_JOB_GB`, `MIN_FREE_DISK_GB`, disk sweep target, worktree pool `KEEP` |
 
 Environment overrides use the `AGENT_RUNNER_` prefix (for example the opencode lane count). Backends are a `backends` list in the config, and each entry has a name, an adapter `type`, a command, models, quota patterns, a cooldown and a lane count.
@@ -297,7 +307,7 @@ The gateway's routing is in `ModelGateway.resolve_role`, and session creation in
 - Corrupt state is not auto-repaired. The JSON loader raises on invalid JSON, so a corrupt state file stops the runner at startup. The original folder held a `.corrupt-<timestamp>` copy of a state file, so it did happen once. The atomic replace and lock reduce the risk. Keep timestamped backups, as the queue tools do, and do not hand-edit state while a runner runs. `idle-restart.py` logs and skips writing control files if it cannot read the state.
 - Interrupted slices are recoverable. A fresh runner treats `running` slices as interrupted: it requeues them, archives the leftover claim (or the relaunch is blocked) and deletes the stale `.slice-active` (or the worker cap stays full). When a second runner is alive, only slices with a dead owner are requeued. Liveness uses pid and process creation time.
 - Quota text in transcripts. Only error events and stderr are scanned, so a worker mentioning "rate limit" does not pause a backend.
-- Per-session opencode data directories fix "database is locked" failures from one shared store; a transient-error retry covers the rest. Stale archived sessions are disarmed at startup unless a peer runner still owns slices.
+- Per-session opencode data directories fix "database is locked" failures from one shared store; transient-error retries with backoff cover the rest, and the pack breaker stops a shared failure (a stuck git lock) from burning through the queue. Stale archived sessions are disarmed at startup unless a peer runner still owns slices.
 - Windows quirks handled: redirected stdout is cp1252 so the runner reconfigures to UTF-8 with replacement; `gh` output can carry a BOM; MSVC logs contain non-ASCII bytes (`grep -a`); CRLF edits are rejected (LF only).
 - Commit charge, not RAM, causes MSVC failures; per-worktree builds fill disks quickly. Hence the guards and sweeps.
 - Hung child processes: the recovery prompt forbids running `clang-format-diff` without piping a diff in, because it blocks on stdin.
@@ -313,7 +323,7 @@ Shared-copy paths.
 |---|---|
 | `runners/desktop-runner.py` | Runner for the C++ client/server lane: scheduling, slice worker, PR drain, state, status |
 | `runners/web-runner.py` | Same design for the web lane (npm, Vitest, `web-slot.sh`) |
-| `gateway/agent_gateway.py` | Backend selection, CLI sessions, quota and stall detection, JSON repair, opencode lanes, merge-safety helpers |
+| `gateway/agent_gateway.py` | Backend selection, CLI sessions, quota vs transient classification, retry with backoff, wrap-up nudge, stall detection, JSON repair, opencode lanes, merge-safety helpers |
 | `gateway/usage_guard.py` | Pace the claude backend by 5-hour usage; can hold all open PRs |
 | `lifecycle/launch.py` | Detached `pythonw` launcher that redirects output to a log |
 | `lifecycle/idle-restart.py` | Stop agents at tool-free breakpoints, write control files, relaunch |
@@ -328,6 +338,9 @@ Shared-copy paths.
 | `build/build-slot.sh`, `web-slot.sh` | Shared build semaphores, memory and disk guards, ccache env |
 | `build/quiet-build.sh`, `quiet-test.sh`, `compile-only.sh`, `compile-only.py` | MSVC/CMake build, test and compile-only wrappers |
 | `build/nopch-default` | One-line PCH off switch |
+| `build/ccache.conf.example` | Example ccache settings (size, ignored options) |
+| `config/opencode.worker.json` | opencode config for workers: denies web search, web fetch and questions |
+| `config/worker-prompt-rules.md` | Speed rules appended to every worker prompt |
 | `build/wait-slot.sh`, `wait-free.sh`, `wait-disk.sh` | Blocking waits on slots, file ownership, disk |
 | `worktrees/recycle-worktree.sh`, `release-worktree.sh`, `warm-pool.sh` | Worktree reuse pool and warming |
 | `worktrees/free-builds.py`, `clean-builds.sh`, `prune-worktrees.sh`, `prune-web-worktrees.sh` | Disk reclamation and pruning |
@@ -335,3 +348,7 @@ Shared-copy paths.
 | `examples/example-queue.json`, `examples/example-control.json` | Sample queue and control file |
 | `config.json` | Central configuration |
 | Runtime dirs: `claims/`, `claims-archive/`, `build-slots/`, `web-slots/`, `scratch/`, `logs/` | same | Created at run time |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
